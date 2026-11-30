@@ -42,6 +42,7 @@ paths, and the suite must keep at least 95% code coverage.
   - [Configuration](#configuration)
   - [Local Kubernetes deployment](#local-kubernetes-deployment)
   - [OpenShift: PostgreSQL setup](#openshift-postgresql-setup)
+  - [OpenShift: deploy step](#openshift-deploy-step)
   - [Project layout](#project-layout)
   - [Development workflow](#development-workflow)
   - [License](#license)
@@ -523,12 +524,43 @@ oc get pods,pvc,svc -l app=postgres
 `Bound`. Deleting the Pod keeps the data, because the StatefulSet reattaches
 the same PVC. Deleting the PVC deletes the data.
 
+## OpenShift: deploy step
+
+The `deploy` Task in `.tekton/tasks.yaml` deploys the API with the manifests in
+`.tekton/deploy/`:
+
+- `deployment.yaml`: the API, reading the `postgres-credentials` Secret. The
+  Task replaces `PROMOTIONS_IMAGE` with the pipeline's `IMAGE_NAME`.
+- `service.yaml` and `route.yaml`: expose the API over HTTPS through an
+  OpenShift Route.
+
+The Task applies the manifests, waits for the rollout (`ROLLOUT_TIMEOUT`,
+default `300s`), checks `GET /health` through the Route and returns the Route
+URL as its `url` result. If the pods do not become ready, the Task prints their
+events and logs and fails, so the PipelineRun fails. The previous version keeps
+running.
+
+`IMAGE_NAME` defaults to `promotions:latest` in this project's internal
+registry. PostgreSQL must be set up first (see above). To load the Tasks and
+the Pipeline into a project:
+
+```bash
+oc apply -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
+```
+
+After a run, check the application:
+
+```bash
+oc get pods,svc,route -l app=promotions
+curl -i "https://$(oc get route promotions -o jsonpath='{.spec.host}')/health"
+```
+
 ## Project layout
 
 ```text
 .devcontainer/          - VS Code Dev Container: Dockerfile + docker-compose with PostgreSQL
 .github/ISSUE_TEMPLATE/ - User Story and Bug Report issue templates
-.tekton/                - Tekton pipeline, tasks and triggers (events/), plus OpenShift PostgreSQL manifests (postgres/)
+.tekton/                - Tekton pipeline, tasks and triggers (events/), plus OpenShift manifests for PostgreSQL (postgres/) and the API (deploy/)
 Dockerfile              - non-root production application image
 k8s/                    - local Kubernetes application and PostgreSQL manifests
 Makefile                - make test / make lint / make run

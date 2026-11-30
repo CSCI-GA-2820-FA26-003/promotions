@@ -10,6 +10,10 @@ spec:
     - name: GIT_REF
       type: string
       default: master
+    - name: IMAGE_NAME
+      type: string
+      description: Image to build and deploy (internal registry of this project)
+      default: image-registry.openshift-image-registry.svc:5000/$(context.pipelineRun.namespace)/promotions:latest
   workspaces:
     - name: pipeline-workspace
   tasks:
@@ -47,3 +51,14 @@ spec:
       workspaces:
         - name: source
           workspace: pipeline-workspace
+    - name: deploy
+      # TODO(#80): change to runAfter: [build] once the build task is added
+      runAfter: [lint, tests]
+      taskRef:
+        name: deploy
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+      params:
+        - name: IMAGE
+          value: $(params.IMAGE_NAME)

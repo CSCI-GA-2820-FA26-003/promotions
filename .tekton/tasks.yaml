@@ -146,10 +146,11 @@ spec:
 
         echo "***** Waiting for the rollout *****"
         if ! oc rollout status deployment/promotions --timeout="$ROLLOUT_TIMEOUT"; then
-          echo "Deployment did not become ready. Recent pod events and logs:"
+          echo "Deployment did not become ready. Pods, then events and logs of the newest pod:"
           oc get pods -l app=promotions
-          oc describe pods -l app=promotions | tail -n 30
-          oc logs deployment/promotions --tail=30 || true
+          NEWEST=$(oc get pods -l app=promotions --sort-by=.metadata.creationTimestamp -o name | tail -n 1)
+          oc describe "$NEWEST" | sed -n '/^Events:/,$p'
+          oc logs "$NEWEST" --tail=30 || true
           exit 1
         fi
 

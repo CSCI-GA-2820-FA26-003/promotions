@@ -41,6 +41,7 @@ paths, and the suite must keep at least 95% code coverage.
   - [Admin UI and BDD tests](#admin-ui-and-bdd-tests)
   - [Configuration](#configuration)
   - [Local Kubernetes deployment](#local-kubernetes-deployment)
+  - [OpenShift: PostgreSQL setup](#openshift-postgresql-setup)
   - [Project layout](#project-layout)
   - [Development workflow](#development-workflow)
   - [License](#license)
@@ -486,11 +487,48 @@ kubectl --context k3d-nyu-devops -n promotions logs deployment/promotions
 the local registry available for the next cluster; remove that separately with
 `k3d registry delete cluster-registry` when it is no longer needed.
 
+## OpenShift: PostgreSQL setup
+
+The deployed Promotions API needs PostgreSQL in the same OpenShift project.
+This is a one-time setup per project, done before the pipeline first deploys
+the application. The manifests are in `.tekton/postgres/`:
+
+- `statefulset.yaml`: PostgreSQL 16 using the `quay.io/sclorg/postgresql-16-c9s`
+  image, which runs under OpenShift's random user IDs. Its data is kept on a
+  1 GiB PersistentVolumeClaim (`data-postgres-0`).
+- `service.yaml`: a Service named `postgres`, so the application connects to
+  the database at `postgres:5432`.
+
+The credentials are not committed. Create them as a Secret in the cluster.
+Use any database user name except `postgres`, which the image reserves:
+
+```bash
+oc project <your-project>
+oc create secret generic postgres-credentials \
+  --from-literal=POSTGRES_USER=promotions \
+  --from-literal=POSTGRES_PASSWORD="$(openssl rand -hex 16)" \
+  --from-literal=POSTGRES_DB=promotions
+```
+
+The application reads the same `postgres-credentials` Secret, so the key names
+must stay as shown. Then apply the manifests and wait for the database:
+
+```bash
+oc apply -f .tekton/postgres/
+oc rollout status statefulset/postgres --timeout=240s
+oc get pods,pvc,svc -l app=postgres
+```
+
+`postgres-0` should show `1/1 Running`, and `data-postgres-0` should be
+`Bound`. Deleting the Pod keeps the data, because the StatefulSet reattaches
+the same PVC. Deleting the PVC deletes the data.
+
 ## Project layout
 
 ```text
 .devcontainer/          - VS Code Dev Container: Dockerfile + docker-compose with PostgreSQL
 .github/ISSUE_TEMPLATE/ - User Story and Bug Report issue templates
+.tekton/                - Tekton pipeline, tasks and triggers (events/), plus OpenShift PostgreSQL manifests (postgres/)
 Dockerfile              - non-root production application image
 k8s/                    - local Kubernetes application and PostgreSQL manifests
 Makefile                - make test / make lint / make run

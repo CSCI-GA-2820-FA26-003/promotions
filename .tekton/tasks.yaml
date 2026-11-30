@@ -87,3 +87,75 @@ spec:
 
         echo "***** Running Tests *****"
         make test
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: deploy
+spec:
+  description: >-
+    Deploy the Promotions API to OpenShift with the given image, wait until it
+    is ready, and return its Route URL. Needs PostgreSQL and the
+    postgres-credentials Secret (see the README).
+  workspaces:
+    - name: source
+      description: The workspace with the source code.
+  params:
+    - name: IMAGE
+      description: The image to deploy, from the build step.
+    - name: MANIFEST_DIR
+      description: Folder in the source with the Deployment, Service and Route.
+      default: .tekton/deploy
+    - name: ROLLOUT_TIMEOUT
+      description: How long to wait for the new pods to become ready.
+      default: 300s
+  results:
+    - name: url
+      description: The HTTPS URL of the deployed application, for the BDD tests.
+  steps:
+    - name: deploy
+      image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: IMAGE
+          value: $(params.IMAGE)
+        - name: MANIFEST_DIR
+          value: $(params.MANIFEST_DIR)
+        - name: ROLLOUT_TIMEOUT
+          value: $(params.ROLLOUT_TIMEOUT)
+      script: |
+        #!/bin/bash
+        set -euo pipefail
+
+        echo "***** Checking prerequisites *****"
+        if ! oc get secret postgres-credentials > /dev/null; then
+          echo "The postgres-credentials Secret is missing. Set up PostgreSQL first (see README)."
+          exit 1
+        fi
+
+        echo "***** Deploying $IMAGE *****"
+        BEFORE=$(oc get deployment promotions -o jsonpath='{.metadata.generation}' 2>/dev/null || echo none)
+        sed "s|PROMOTIONS_IMAGE|${IMAGE}|" "$MANIFEST_DIR/deployment.yaml" | oc apply -f -
+        oc apply -f "$MANIFEST_DIR/service.yaml" -f "$MANIFEST_DIR/route.yaml"
+
+        # Same image name as last time (e.g. :latest): restart so the new image is pulled
+        AFTER=$(oc get deployment promotions -o jsonpath='{.metadata.generation}')
+        if [ "$BEFORE" = "$AFTER" ]; then
+          oc rollout restart deployment/promotions
+        fi
+
+        echo "***** Waiting for the rollout *****"
+        if ! oc rollout status deployment/promotions --timeout="$ROLLOUT_TIMEOUT"; then
+          echo "Deployment did not become ready. Recent pod events and logs:"
+          oc get pods -l app=promotions
+          oc describe pods -l app=promotions | tail -n 30
+          oc logs deployment/promotions --tail=30 || true
+          exit 1
+        fi
+
+        echo "***** Checking the health endpoint through the Route *****"
+        URL="https://$(oc get route promotions -o jsonpath='{.spec.host}')"
+        curl -fsS --retry 10 --retry-delay 3 --retry-all-errors "$URL/health"
+        echo
+        printf "%s" "$URL" > "$(results.url.path)"
+        echo "Deployed to $URL"

@@ -51,9 +51,31 @@ spec:
       workspaces:
         - name: source
           workspace: pipeline-workspace
-    - name: deploy
-      # TODO(#80): change to runAfter: [build] once the build task is added
+    - name: build
       runAfter: [lint, tests]
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: buildah
+          - name: namespace
+            value: openshift-pipelines
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+      params:
+        - name: IMAGE
+          value: $(params.IMAGE_NAME)
+        - name: DOCKERFILE
+          value: ./Dockerfile
+        - name: CONTEXT
+          value: .
+        - name: TLS_VERIFY
+          value: "true"
+    - name: deploy
+      runAfter: [build]
       taskRef:
         name: deploy
       workspaces:
@@ -61,4 +83,4 @@ spec:
           workspace: pipeline-workspace
       params:
         - name: IMAGE
-          value: $(params.IMAGE_NAME)
+          value: $(params.IMAGE_NAME)@$(tasks.build.results.IMAGE_DIGEST)

@@ -548,6 +548,53 @@ the Pipeline into a project:
 oc apply -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
 ```
 
+### Build and push the pipeline image (#80)
+
+The pipeline now runs `clone -> (lint, tests) -> build -> deploy`. `build` uses
+OpenShift Pipelines' installed `buildah` Task through the same cluster resolver
+as `git-clone`, reading the repository root Dockerfile from `pipeline-workspace`.
+No custom build Task is duplicated in `.tekton/tasks.yaml`. A failed lint, test,
+build or push stops downstream deployment; errors are not ignored. The deploy
+Task receives `IMAGE_NAME@IMAGE_DIGEST`, using Buildah's `IMAGE_DIGEST` result so
+it deploys the image actually pushed by this run, even when the tag is reused.
+
+Before the first run, verify the cluster's Buildah Task contract:
+
+```bash
+oc get task buildah -n openshift-pipelines -o yaml
+```
+
+It must accept `IMAGE`, `DOCKERFILE`, `CONTEXT`, `TLS_VERIFY`, expose the `source`
+workspace and return `IMAGE_DIGEST`. Keep TLS verification enabled. For the
+OpenShift internal registry, run in the application's project with the existing
+`pipeline` ServiceAccount (also used by our TriggerTemplate). That account must
+already have registry push permission in the target project and be permitted
+to run the installed Buildah Task under the cluster's security policy. Check
+with the project/cluster administrator if either is missing; do not change SCCs
+or grant broad permissions just to bypass a failed build. Registry credentials
+belong to the ServiceAccount's registry Secrets, never to these YAML files.
+External registries additionally require a trusted CA and appropriate registry
+credentials for that account.
+
+Example manual verification with the Tekton CLI (after PostgreSQL setup):
+
+```bash
+tkn pipeline start promotions-pipeline \
+  --serviceaccount pipeline \
+  --param GIT_REPO=https://github.com/CSCI-GA-2820-FA26-003/promotions.git \
+  --param GIT_REF=master \
+  --workspace name=pipeline-workspace,claimName=pipeline-pvc \
+  --showlog
+```
+
+Use the PVC name from `.tekton/workspace.yaml`, or a separate disposable source
+PVC if another PipelineRun is using it. After a successful run, inspect the
+build TaskRun's `IMAGE_DIGEST` and confirm `oc get deployment promotions
+-o jsonpath='{.spec.template.spec.containers[0].image}'` includes that digest.
+For a negative test, use a disposable Git branch with an invalid Dockerfile:
+the build TaskRun must fail and the deploy task must be skipped. Do not alter
+master for this test. Also verify that a lint/test failure skips build and deploy.
+
 After a run, check the application:
 
 ```bash

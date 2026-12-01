@@ -72,7 +72,7 @@ spec:
           value: ./Dockerfile
         - name: CONTEXT
           value: .
-        - name: TLSVERIFY
+        - name: TLS_VERIFY
           value: "true"
     - name: deploy
       runAfter: [build]

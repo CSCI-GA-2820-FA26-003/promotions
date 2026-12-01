@@ -564,7 +564,7 @@ Before the first run, verify the cluster's Buildah Task contract:
 oc get task buildah -n openshift-pipelines -o yaml
 ```
 
-It must accept `IMAGE`, `DOCKERFILE`, `CONTEXT`, `TLSVERIFY`, expose the `source`
+It must accept `IMAGE`, `DOCKERFILE`, `CONTEXT`, `TLS_VERIFY`, expose the `source`
 workspace and return `IMAGE_DIGEST`. Keep TLS verification enabled. For the
 OpenShift internal registry, run in the application's project with the existing
 `pipeline` ServiceAccount (also used by our TriggerTemplate). That account must

@@ -175,7 +175,7 @@ spec:
   params:
     - name: IMAGE
       description: Container image with Python
-      default: quay.io/rofrano/python:3.12-slim
+      default: rofrano/pipeline-selenium:sp26
     - name: URL
       description: The URL of the deployed application, from the deploy step.
   steps:

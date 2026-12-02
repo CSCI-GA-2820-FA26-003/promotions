@@ -176,7 +176,7 @@ spec:
     - name: IMAGE
       description: Container image with Python
       default: rofrano/pipeline-selenium:sp26
-    - name: URL
+    - name: BASE_URL
       description: The URL of the deployed application, from the deploy step.
   steps:
     - name: bdd-tests
@@ -184,7 +184,7 @@ spec:
       workingDir: $(workspaces.source.path)
       env:
         - name: BASE_URL
-          value: $(params.URL)
+          value: $(params.BASE_URL)
       script: |
         #!/bin/bash
         set -e

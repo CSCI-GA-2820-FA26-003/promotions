@@ -92,5 +92,5 @@ spec:
         - name: source
           workspace: pipeline-workspace
       params:
-        - name: URL
+        - name: BASE_URL
           value: $(tasks.deploy.results.url)

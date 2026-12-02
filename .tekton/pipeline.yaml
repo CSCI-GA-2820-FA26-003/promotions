@@ -84,3 +84,13 @@ spec:
       params:
         - name: IMAGE
           value: $(params.IMAGE_NAME)@$(tasks.build.results.IMAGE_DIGEST)
+    - name: bdd-tests
+      runAfter: [deploy]
+      taskRef:
+        name: bdd-tests
+      workspaces:
+        - name: source
+          workspace: pipeline-workspace
+      params:
+        - name: URL
+          value: $(tasks.deploy.results.url)

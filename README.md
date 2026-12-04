@@ -43,16 +43,19 @@ paths, and the suite must keep at least 95% code coverage.
   - [Local Kubernetes deployment](#local-kubernetes-deployment)
   - [OpenShift: PostgreSQL setup](#openshift-postgresql-setup)
   - [OpenShift: Tekton CI/CD pipeline](#openshift-tekton-cicd-pipeline)
+    - [Quick start on a new cluster](#quick-start-on-a-new-cluster)
     - [Pipeline setup and parameters](#pipeline-setup-and-parameters)
+    - [Start a PipelineRun manually](#start-a-pipelinerun-manually)
     - [Clone, lint and unit tests](#clone-lint-and-unit-tests)
   - [OpenShift: deploy step](#openshift-deploy-step)
-    - [Build and push the pipeline image (#80)](#build-and-push-the-pipeline-image-80)
+    - [Build and push the pipeline image](#build-and-push-the-pipeline-image)
     - [BDD acceptance tests](#bdd-acceptance-tests)
   - [OpenShift: GitHub webhook and automatic execution](#openshift-github-webhook-and-automatic-execution)
     - [Install the event resources](#install-the-event-resources)
     - [Configure the GitHub webhook](#configure-the-github-webhook)
     - [Pipeline workspaces](#pipeline-workspaces)
     - [Verify and troubleshoot](#verify-and-troubleshoot)
+    - [Developer Sandbox idling (503 from the Routes)](#developer-sandbox-idling-503-from-the-routes)
   - [Project layout](#project-layout)
   - [Development workflow](#development-workflow)
   - [License](#license)
@@ -559,6 +562,31 @@ flowchart TD
     L --> N[BDD tests against deployed URL]
 ```
 
+### Quick start on a new cluster
+
+Run these in order, from the repo root, in a **development** project (the BDD stage clears and seeds data).
+
+1. Log in and select your project:
+   ```bash
+   oc login --token=<token> --server=<server>
+   oc project <your-project>
+   ```
+2. Deploy PostgreSQL and create the `postgres-credentials` Secret (see [OpenShift: PostgreSQL setup](#openshift-postgresql-setup); the deploy task fails without that Secret).
+3. Create the workspace PVC:
+   ```bash
+   oc apply -f .tekton/workspace.yaml
+   ```
+4. Install the Tasks and the Pipeline:
+   ```bash
+   oc apply -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
+   ```
+5. Install the Triggers and the EventListener Route:
+   ```bash
+   oc apply -f .tekton/events/
+   ```
+6. Start a run manually: see [Start a PipelineRun manually](#start-a-pipelinerun-manually).
+7. Optional: add the GitHub webhook: see [OpenShift: GitHub webhook and automatic execution](#openshift-github-webhook-and-automatic-execution).
+
 ### Pipeline setup and parameters
 
 Prerequisites: access to an OpenShift project with OpenShift Pipelines and
@@ -579,6 +607,23 @@ oc get pipeline promotions-pipeline
 | `GIT_REPO` | Required | Git repository URL |
 | `GIT_REF` | `master` | Git branch or commit SHA to clone |
 | `IMAGE_NAME` | Internal registry, current project, `promotions:latest` | Image to build and push |
+
+### Start a PipelineRun manually
+
+Create the workspace PVC and start a run by hand. Use this to check the pipeline before the webhook is set up.
+
+```bash
+oc apply -f .tekton/workspace.yaml
+tkn pipeline start promotions-pipeline \
+  --serviceaccount pipeline \
+  --param GIT_REPO=https://github.com/CSCI-GA-2820-FA26-003/promotions.git \
+  --param GIT_REF=master \
+  --workspace name=pipeline-workspace,claimName=pipeline-pvc \
+  --showlog
+```
+
+Use the PVC name from `.tekton/workspace.yaml`, or a separate disposable source
+PVC if another PipelineRun is using it.
 
 ### Clone, lint and unit tests
 
@@ -612,7 +657,7 @@ The `deploy` Task in `.tekton/tasks.yaml` deploys the API with the manifests in
 The Task applies the manifests, waits for the rollout (`ROLLOUT_TIMEOUT`,
 default `300s`), checks `GET /health` through the Route and returns the Route
 URL as its `url` result. If the pods do not become ready, the Task prints their
-events and logs and fails, so the PipelineRun fails. A failed rollout does not automatically roll back the Deployment.
+events and logs and fails, so the PipelineRun fails. A failed rollout does not automatically roll back the Deployment spec, but the previous pods keep serving traffic until the new ones are ready.
 
 `IMAGE_NAME` defaults to `promotions:latest` in this project's internal
 registry. PostgreSQL must be set up first (see above). To load the Tasks and
@@ -622,7 +667,7 @@ the Pipeline into a project:
 oc apply -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
 ```
 
-### Build and push the pipeline image (#80)
+### Build and push the pipeline image
 
 The pipeline runs `clone -> (lint, tests) -> build -> deploy -> bdd-tests`. `build` uses
 OpenShift Pipelines' installed `buildah` Task through the same cluster resolver
@@ -652,25 +697,15 @@ credentials for that account.
 
 Example manual verification with the Tekton CLI (after PostgreSQL setup).
 Use a development project because the final BDD stage modifies application data.
-Create the manual workspace PVC first:
+Start a run as described in [Start a PipelineRun manually](#start-a-pipelinerun-manually).
 
-```bash
-oc apply -f .tekton/workspace.yaml
-tkn pipeline start promotions-pipeline \
-  --serviceaccount pipeline \
-  --param GIT_REPO=https://github.com/CSCI-GA-2820-FA26-003/promotions.git \
-  --param GIT_REF=master \
-  --workspace name=pipeline-workspace,claimName=pipeline-pvc \
-  --showlog
-```
-
-Use the PVC name from `.tekton/workspace.yaml`, or a separate disposable source
-PVC if another PipelineRun is using it. After a successful run, inspect the
+After a successful run, inspect the
 build TaskRun's `IMAGE_DIGEST` and confirm `oc get deployment promotions
 -o jsonpath='{.spec.template.spec.containers[0].image}'` includes that digest.
 For a negative test, use a disposable Git branch with an invalid Dockerfile:
 the build TaskRun must fail and the deploy task must be skipped. Do not alter
 master for this test. Also verify that a lint/test failure skips build and deploy.
+
 
 After a run, check the application:
 
@@ -791,6 +826,17 @@ For a Pending run, inspect its Pods and PVC events (`oc get pods,pvc` and
 for deployment failures, also check `oc describe deployment promotions` and
 `oc logs deployment/promotions`. The OpenShift web console under **Pipelines**
 provides the same run status and task logs.
+
+### Developer Sandbox idling (503 from the Routes)
+
+After about 12 hours of inactivity the sandbox scales workloads to zero: the Routes return 503 and `oc get pods` shows no pods. Wake PostgreSQL first, then the app and the listener:
+
+```bash
+oc scale statefulset/postgres --replicas=1
+oc scale deploy/promotions deploy/el-cd-listener --replicas=1
+```
+
+The `promotions` pod may restart once or twice while it waits for the database.
 
 ## Project layout
 

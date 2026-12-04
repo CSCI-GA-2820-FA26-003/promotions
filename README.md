@@ -42,7 +42,17 @@ paths, and the suite must keep at least 95% code coverage.
   - [Configuration](#configuration)
   - [Local Kubernetes deployment](#local-kubernetes-deployment)
   - [OpenShift: PostgreSQL setup](#openshift-postgresql-setup)
+  - [OpenShift: Tekton CI/CD pipeline](#openshift-tekton-cicd-pipeline)
+    - [Pipeline setup and parameters](#pipeline-setup-and-parameters)
+    - [Clone, lint and unit tests](#clone-lint-and-unit-tests)
   - [OpenShift: deploy step](#openshift-deploy-step)
+    - [Build and push the pipeline image (#80)](#build-and-push-the-pipeline-image-80)
+    - [BDD acceptance tests](#bdd-acceptance-tests)
+  - [OpenShift: GitHub webhook and automatic execution](#openshift-github-webhook-and-automatic-execution)
+    - [Install the event resources](#install-the-event-resources)
+    - [Configure the GitHub webhook](#configure-the-github-webhook)
+    - [Pipeline workspaces](#pipeline-workspaces)
+    - [Verify and troubleshoot](#verify-and-troubleshoot)
   - [Project layout](#project-layout)
   - [Development workflow](#development-workflow)
   - [License](#license)
@@ -524,21 +534,85 @@ oc get pods,pvc,svc -l app=postgres
 `Bound`. Deleting the Pod keeps the data, because the StatefulSet reattaches
 the same PVC. Deleting the PVC deletes the data.
 
+## OpenShift: Tekton CI/CD pipeline
+
+The `promotions-pipeline` in `.tekton/pipeline.yaml` automates integration,
+image creation, deployment and acceptance testing. GitHub pushes to `master`
+start the pipeline through Tekton Triggers. The same pipeline can also be
+started manually using the Tekton CLI.
+
+```mermaid
+flowchart TD
+    A[GitHub push] --> B[HTTPS webhook Route]
+    B --> C[EventListener]
+    C --> D{Push to master?}
+    D -->|No| E[Ignore event]
+    D -->|Yes| F[TriggerBinding and TriggerTemplate]
+    F --> G[PipelineRun with dedicated PVC]
+    M[Manual PipelineRun] --> H[Clone]
+    G --> H
+    H --> I[Lint]
+    H --> J[Unit tests]
+    I --> K[Build and push image]
+    J --> K
+    K --> L[Deploy by image digest]
+    L --> N[BDD tests against deployed URL]
+```
+
+### Pipeline setup and parameters
+
+Prerequisites: access to an OpenShift project with OpenShift Pipelines and
+Tekton Triggers installed, the `oc` CLI, the `tkn` CLI for manual runs, a
+provisionable default StorageClass, and the PostgreSQL setup described above.
+The existing `pipeline` ServiceAccount needs permission to create PipelineRuns,
+run the configured Tasks, push images to the target registry and deploy the
+application in the project. Consult the administrator if permissions are missing.
+
+```bash
+oc project <your-project>
+oc apply -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
+oc get pipeline promotions-pipeline
+```
+
+| Parameter | Default | Purpose |
+|-----------|---------|---------|
+| `GIT_REPO` | Required | Git repository URL |
+| `GIT_REF` | `master` | Git branch or commit SHA to clone |
+| `IMAGE_NAME` | Internal registry, current project, `promotions:latest` | Image to build and push |
+
+### Clone, lint and unit tests
+
+- `clone`: resolves the installed `git-clone` Task in `openshift-pipelines`
+  through the cluster resolver. It passes `GIT_REPO` as `URL` and `GIT_REF`
+  as `REVISION`, with `DELETE_EXISTING=true`, and writes the checkout to
+  `pipeline-workspace`.
+- `lint`: a custom Task in `.tekton/tasks.yaml` that installs `make` and the
+  locked development dependencies with Pipenv in a Python 3.12 container,
+  then runs `make lint`.
+- `tests`: invokes the custom `unit-tests` Task, using the same dependency
+  setup and a temporary `postgres:16-alpine` sidecar. It connects to
+  `localhost:5432/testdb`, waits for the database port and runs `make test`
+  (the project's coverage threshold is 95%). The sidecar is separate from
+  the deployed application's database.
+
+Lint and unit tests run in parallel after cloning. Both must succeed before
+Buildah builds and pushes the image.
+
 ## OpenShift: deploy step
 
 The `deploy` Task in `.tekton/tasks.yaml` deploys the API with the manifests in
 `.tekton/deploy/`:
 
 - `deployment.yaml`: the API, reading the `postgres-credentials` Secret. The
-  Task replaces `PROMOTIONS_IMAGE` with the pipeline's `IMAGE_NAME`.
+  Task replaces `PROMOTIONS_IMAGE` with the image reference supplied by the
+  pipeline, including the digest returned by Buildah.
 - `service.yaml` and `route.yaml`: expose the API over HTTPS through an
   OpenShift Route.
 
 The Task applies the manifests, waits for the rollout (`ROLLOUT_TIMEOUT`,
 default `300s`), checks `GET /health` through the Route and returns the Route
 URL as its `url` result. If the pods do not become ready, the Task prints their
-events and logs and fails, so the PipelineRun fails. The previous version keeps
-running.
+events and logs and fails, so the PipelineRun fails. A failed rollout does not automatically roll back the Deployment.
 
 `IMAGE_NAME` defaults to `promotions:latest` in this project's internal
 registry. PostgreSQL must be set up first (see above). To load the Tasks and
@@ -550,7 +624,7 @@ oc apply -f .tekton/tasks.yaml -f .tekton/pipeline.yaml
 
 ### Build and push the pipeline image (#80)
 
-The pipeline now runs `clone -> (lint, tests) -> build -> deploy`. `build` uses
+The pipeline runs `clone -> (lint, tests) -> build -> deploy -> bdd-tests`. `build` uses
 OpenShift Pipelines' installed `buildah` Task through the same cluster resolver
 as `git-clone`, reading the repository root Dockerfile from `pipeline-workspace`.
 No custom build Task is duplicated in `.tekton/tasks.yaml`. A failed lint, test,
@@ -576,9 +650,12 @@ belong to the ServiceAccount's registry Secrets, never to these YAML files.
 External registries additionally require a trusted CA and appropriate registry
 credentials for that account.
 
-Example manual verification with the Tekton CLI (after PostgreSQL setup):
+Example manual verification with the Tekton CLI (after PostgreSQL setup).
+Use a development project because the final BDD stage modifies application data.
+Create the manual workspace PVC first:
 
 ```bash
+oc apply -f .tekton/workspace.yaml
 tkn pipeline start promotions-pipeline \
   --serviceaccount pipeline \
   --param GIT_REPO=https://github.com/CSCI-GA-2820-FA26-003/promotions.git \
@@ -601,6 +678,119 @@ After a run, check the application:
 oc get pods,svc,route -l app=promotions
 curl -i "https://$(oc get route promotions -o jsonpath='{.spec.host}')/health"
 ```
+
+### BDD acceptance tests
+
+After `deploy` succeeds, `bdd-tests` runs the custom Task of the same name
+from `.tekton/tasks.yaml`. It uses `rofrano/pipeline-selenium:sp26`, installs
+locked development dependencies with Pipenv and executes `behave` from the
+cloned source. The pipeline passes `$(tasks.deploy.results.url)` as `BASE_URL`,
+so the tests exercise the deployed application through its HTTPS Route rather
+than localhost. A failed BDD test fails the PipelineRun; it does not automatically
+roll back the deployed application.
+
+**Use a development/test project:** the BDD scenarios clear and seed promotion
+records through the API. Do not run them against production data.
+
+## OpenShift: GitHub webhook and automatic execution
+
+The manifests in `.tekton/events/` automate PipelineRun creation when GitHub
+sends a push event:
+
+| File | Purpose |
+|------|---------|
+| `event_listener.yaml` | Creates `cd-listener` using the `pipeline` ServiceAccount and references `cd-trigger`. Tekton creates the `el-cd-listener` Service. |
+| `trigger.yaml` | Defines `cd-trigger`; a CEL interceptor accepts only `X-GitHub-Event: push` and `body.ref == 'refs/heads/master'`. |
+| `trigger_binding.yaml` | Extracts `body.repository.html_url`, `body.repository.name` and `body.after` (the pushed commit SHA). |
+| `trigger_template.yaml` | Creates a PipelineRun for `promotions-pipeline`, passes `GIT_REPO` and `GIT_REF`, and provisions a dedicated workspace PVC. The pipeline's default `IMAGE_NAME` is used. |
+| `route.yaml` | Exposes `el-cd-listener` through the `http-listener` Service port using edge TLS termination and redirects HTTP to HTTPS. |
+
+### Install the event resources
+
+After setting up PostgreSQL and applying the Tasks and Pipeline:
+
+```bash
+oc apply -f .tekton/events/
+oc get eventlisteners.triggers.tekton.dev cd-listener
+oc describe eventlisteners.triggers.tekton.dev cd-listener
+oc get svc el-cd-listener
+oc get route el-cd-listener
+```
+
+The EventListener should report `Ready=True`. The Route should show
+`edge/Redirect`. If the Route is not admitted yet, check its status after
+Tekton creates the Service.
+
+### Configure the GitHub webhook
+
+Retrieve the project-specific HTTPS webhook URL:
+
+```bash
+oc get route el-cd-listener -o jsonpath='https://{.spec.host}{"\n"}'
+```
+
+In the GitHub repository, open **Settings → Webhooks → Add webhook**:
+
+1. Set **Payload URL** to the HTTPS URL returned above (not the application Route).
+2. Set **Content type** to `application/json`.
+3. Select **Just the push event**, enable **Active**, and save.
+
+A push to `master` (including a merged pull request) starts a PipelineRun named
+`promotions-pipeline-<repository-name>-<suffix>`. Pushes to other branches and
+non-push events are filtered out. The commit SHA from `body.after` ensures the
+run checks out the revision delivered by the webhook.
+
+The supplied Trigger only filters event type and branch; it does not validate
+GitHub webhook signatures. HTTPS protects transport but does not authenticate
+senders. Before exposing this endpoint outside the course sandbox, configure
+webhook signature verification and appropriate access controls. Never commit
+webhook secrets.
+
+### Pipeline workspaces
+
+All six pipeline stages use `pipeline-workspace` for the source checkout.
+Triggered runs use a `volumeClaimTemplate` in `trigger_template.yaml` with
+`ReadWriteOnce` access and a 1 GiB storage request. Each triggered PipelineRun
+gets its own PVC using the cluster's default StorageClass, preventing concurrent
+runs from overwriting the same checkout.
+
+Manual runs can use the static `pipeline-pvc` defined in `.tekton/workspace.yaml`
+(also 1 GiB, `ReadWriteOnce`). Do not reuse that PVC concurrently. Workspace
+isolation does not isolate the deployed application, image tag or database:
+avoid concurrent deployments and BDD tests against the same development project.
+
+### Verify and troubleshoot
+
+After merging a pull request into `master`, check the GitHub webhook's
+**Recent deliveries** and inspect the PipelineRun:
+
+```bash
+oc get pipelineruns
+oc get taskruns
+oc get pvc
+tkn pipelinerun logs <pipelinerun-name> -f
+oc describe pipelinerun <pipelinerun-name>
+```
+
+Verify that all six stages succeed and that `GIT_REF` matches the pushed commit.
+A push to a feature branch should not create a PipelineRun. An HTTP 202 webhook
+response alone does not prove that the event passed the CEL filter or that the
+pipeline succeeded.
+
+For a missing PipelineRun, check the EventListener and its logs:
+
+```bash
+oc logs deployment/el-cd-listener
+oc get triggers.triggers.tekton.dev cd-trigger
+oc get triggerbindings.triggers.tekton.dev cd-binding
+oc get triggertemplates.triggers.tekton.dev cd-template
+```
+
+For a Pending run, inspect its Pods and PVC events (`oc get pods,pvc` and
+`oc describe pvc <claim-name>`). For failed Tasks, inspect the PipelineRun logs;
+for deployment failures, also check `oc describe deployment promotions` and
+`oc logs deployment/promotions`. The OpenShift web console under **Pipelines**
+provides the same run status and task logs.
 
 ## Project layout
 
